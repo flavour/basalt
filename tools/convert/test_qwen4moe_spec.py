@@ -39,6 +39,13 @@ class DefaultsTest(unittest.TestCase):
         self.assertTrue(s.is_qsa(3) and not s.is_qsa(0))
         tc = dict(TEXT, ple_layer_ids=[1], layer_types=["linear_attention", "full_attention"] * 20)
         self.assertEqual(Q.Spec.from_text_config(tc).kinds[1], Q.QSA)
+        agnes = dict(TEXT, model_type="agnes_moe_text", num_hidden_layers=48, num_experts=256, num_experts_per_tok=8,
+                     hc_lowrank=256, indexer_head_dim=128, output_gate_type="sigmoid",
+                     layer_types=["agnes_delta_attention"] * 3 + ["agnes_global_attention"] + (["agnes_delta_attention"] * 3 + ["agnes_global_attention"]) * 11)
+        a = Q.Spec.from_text_config(agnes)
+        self.assertEqual((a.arch, a.layers, a.experts, a.used, a.gate_act), ("qwen4exp", 48, 256, 8, "sigmoid"))
+        self.assertEqual((a.kinds[:4], sum(a.is_qsa(i) for i in range(a.layers))), ((Q.LINEAR, Q.LINEAR, Q.LINEAR, Q.QSA), 12))
+        self.assertEqual(sum(a.meta()["qwen4exp.attention.recurrent_layers"]), 36)
 
     def test_ple_layers_are_zero_based(self):
         self.assertEqual(self.s.ple_layers, (1,))

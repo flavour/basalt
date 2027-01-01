@@ -145,7 +145,7 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     if template:
         kv["tokenizer.chat_template"] = template
     # Qwen4 writes its chat with its own Python encoder (the Jinja template is for compatibility only); serve renders it
-    if (d / "encoding_qwen4.py").is_file():
+    if (d / "encoding_qwen4.py").is_file() or (d / "encoding_agnes_moe.py").is_file():
         kv["tokenizer.chat_protocol"] = "qwen4"
     return kv
 

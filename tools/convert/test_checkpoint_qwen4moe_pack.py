@@ -239,6 +239,55 @@ class StandalonePackTest(unittest.TestCase):
             run = convert("text.basalt", "--no-vision")
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
 
+    def test_agnes_moe_bf16_checkpoint_full_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d, qwen35 = t / "ck", t / "qwen35"
+            d.mkdir()
+            qwen35.mkdir()
+            tower = {k: v for k, v in Q35T.Fixture(qwen35).tens.items() if k.startswith("model.visual.")}
+            spec = Q.Spec.from_text_config(FIXTURE["base"]["config"])
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            extra = dict(tower)
+            for name, shape in (("mtp.norm.weight", (h,)),
+                                ("mtp.layers.0.mlp.experts.gate_up_proj", (ne, 2 * ff, h)),
+                                ("mtp.layers.0.mlp.experts.down_proj", (ne, h, ff))):
+                extra[name] = ("BF16", shape, bf16(np.ones(shape, dtype=np.float32)).tobytes())
+            build(d, experts="fused", extra=extra)
+            tokenizer_files(d, spec.vocab)
+            (d / "encoding_agnes_moe.py").write_text("# agnes encoder\n", encoding="utf-8")
+            (d / "preprocessor_config.json").write_text(json.dumps({"image_mean": [0.5] * 3, "image_std": [0.5] * 3}))
+            cfg = json.loads((d / "config.json").read_text())
+            tc = dict(cfg["text_config"])
+            tc["model_type"] = "agnes_moe_text"
+            tc["layer_types"] = ["agnes_delta_attention" if k == "linear_attention" else "agnes_global_attention"
+                                 for k in tc["layer_types"]]
+            vc = dict(Q35T.VISION_CONFIG, model_type="agnes_moe_vision")
+            (d / "config.json").write_text(json.dumps({**cfg, "model_type": "agnes_moe", "text_config": tc, "vision_config": vc}))
+
+            conv = [sys.executable, str(Path(__file__).with_name("convert.py")), "--workers", "2"]
+            base, i8, head, final = t / "base.basalt", t / "i8.basalt", t / "head.basalt", t / "final.basalt"
+            for args in (
+                ["--checkpoint", str(d), "--ple-q", "iq4_nl", "--out", str(base)],
+                ["--checkpoint", str(d), "--dense-i8", "only", "--splice", str(base), "--out", str(i8)],
+                ["--checkpoint", str(d), "--splice", str(i8), "--head-i8", "--hc-fp8", "--out", str(head)],
+                ["--one-copy", "--splice", str(head), "--out", str(final)],
+            ):
+                run = subprocess.run([*conv, *args], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+
+            mf = ModelFile(str(final))
+            self.assertTrue({"dense", "dense.index", "experts", "experts.layout", "gguf", "dense_i8", "head_i8",
+                             "hc_fp8", "mtp/dense", "mtp/dense.index", "mtp/experts", "vision/mmproj",
+                             "vision/text_vocab", "meta"} <= set(mf.names()))
+            meta = json.loads(mf.read("meta"))
+            kv = meta["gguf_kv"]
+            self.assertEqual(kv["general.architecture"], "qwen4exp")
+            self.assertEqual(kv["tokenizer.chat_protocol"], "qwen4")
+            self.assertEqual(kv["qwen4exp.attention.recurrent_layers"], [True, True, True, False])
+            self.assertEqual(kv["qwen4exp.full_attention_interval"], 4)
+            self.assertEqual(meta["tensors"]["per_layer_token_embd.weight"]["type"], "IQ4_NL")
+
 
 if __name__ == "__main__":
     unittest.main()
