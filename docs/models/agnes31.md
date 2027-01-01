@@ -31,24 +31,29 @@ Three steps build a `--one-copy` NVFP4 pack with `dense_i8`, `head_i8`, `hc_fp8`
 MTP drafter with draft vocabulary, and the vision tower:
 
 ```sh
-hf download Agnes-AI/Agnes-3.1-Flash --local-dir Agnes-3.1-Flash
+hf download Agnes-AI/Agnes-3.1-Flash
+
+CK=~/.cache/huggingface/hub/models--Agnes-AI--Agnes-3.1-Flash/snapshots/1dee682a8f3fd044fe6fc58c4306cb39124db1e5
+MODELS=/home/fran/models/basalt
 
 # 1. NVFP4 experts, IQ4_NL PLE, int8 dense projections (only copy), int8 head, MTP and vision
-python3 tools/convert/convert.py --checkpoint Agnes-3.1-Flash \
-    --ple-q iq4_nl --dense-i8 only --head-i8 \
-    --name "Agnes-3.1-Flash NVFP4" --out BASE.basalt
+python3 tools/convert/convert.py --checkpoint "$CK" \
+    --expert-device cuda --ple-q iq4_nl --dense-i8 only --head-i8 \
+    --name "Agnes-3.1-Flash NVFP4" --out "$MODELS/BASE.basalt"
 
 # 2. FP8 hyper-connection matrices
-python3 tools/convert/convert.py --checkpoint Agnes-3.1-Flash \
-    --splice BASE.basalt --hc-fp8 --out HEAD.basalt
+python3 tools/convert/convert.py --checkpoint "$CK" \
+    --splice "$MODELS/BASE.basalt" --hc-fp8 --out "$MODELS/HEAD.basalt"
 
 # 3. Remove duplicate copies replaced by dense_i8, head_i8 and hc_fp8
 python3 tools/convert/convert.py --one-copy \
-    --splice HEAD.basalt --out Agnes-3.1-Flash-NVFP4.basalt
+    --splice "$MODELS/HEAD.basalt" --out "$MODELS/Agnes-3.1-Flash-NVFP4.basalt"
 ```
 
-Add `--workers N` (default 16) to match CPU cores. With PyTorch + CUDA installed in the converter environment,
-`--expert-device cuda` rounds experts on the GPU.
+Add `--workers N` (default 16) to match CPU cores; `--expert-device cuda` uses PyTorch with CUDA for routed-expert
+rounding (omit it to run on CPU workers; the rest of step 1 and steps 2–3 always run on CPU workers). Without
+`--expert-stats`, default `--expert-batch 32` uses under 1 GiB of VRAM and gives a modest speedup over multi-core CPU;
+with `--expert-stats`, the GPU avoids much slower CPU GPTQ Cholesky solves (lower `--expert-batch` if VRAM is tight).
 
 - **Uncalibrated vs calibrated experts:** Without `--expert-stats`, step 1 rounds each 16-value block using a
   least-squares UE4M3 scale search (not naive `amax / 6` scaling). Measured on the same `qwen4exp` `kA3b` geometry,
@@ -94,11 +99,45 @@ Two differences from the checkpoint's bundled `encoding_agnes_moe.py`:
 Generation stops on `<|im_end|>` and `<|endoftext|>`, with sampling defaults from `generation_config.json`
 (temperature 1.0, top-p 0.95, top-k 20).
 
-## Drafting, vision and serving
+## Drafting
 
-- **Drafting:** On by default (`--spec 8`; `--spec 0` turns it off) using the checkpoint's embedded MTP layer and the
-  shipped `qwen4-mtp.txt` draft vocabulary. Greedy output is bitwise identical with drafting on or off. Neither DFlash 2
-  nor DMTP drafters exist for Agnes 3.1 Flash.
+On by default (`--spec 8`; `--spec 0` turns it off) using the checkpoint's embedded MTP layer and the shipped
+`qwen4-mtp.txt` draft vocabulary. Greedy output is bitwise identical with drafting on or off.
+
+### Experimental DFlash 2 drafter (remapped from Qwen4-35B-A3B)
+
+No official DFlash 2 or DMTP drafter exists for Agnes 3.1 Flash, but the checkpoint shares `Qwen/Qwen4-35B-A3B`'s
+weights (`L0–15` and `L28–47` correspond to Qwen4-35B-A3B `L0–15` and `L20–39`, with `L16–19` repeated three times as
+`L16–27`, and `embed_tokens[248077]` bit-exact). Because of that `+8` shift,
+[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) can be attached zero-shot by
+remapping its `target_layer_ids` from `[19, 23, 27, 31, 35]` to `[27, 31, 35, 39, 43]` (standard block-input taps; do
+not pass `--drafter-hc-mean`):
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /tmp/agnes-dflash2
+
+python3 -c '
+import json
+p = "/tmp/agnes-dflash2/config.json"
+c = json.load(open(p))
+c["dflash_config"]["target_layer_ids"] = [27, 31, 35, 39, 43]
+json.dump(c, open(p, "w"), indent=2)
+'
+
+python3 tools/convert/convert.py \
+    --drafter /tmp/agnes-dflash2 \
+    --into "$MODELS/Agnes-3.1-Flash-NVFP4.basalt" \
+    --undo-dir /tmp/dflash2-undo
+```
+
+Verification is exact, so an attached drafter only affects speed, never output. Once attached, `basalt serve` selects
+DFlash 2 by default; pass `--drafter mtp` to compare against native MTP, or `--roll-back --into PACK --undo-dir DIR`
+to remove the section bit for bit. For higher acceptance than zero-shot remapping, the 5-layer drafter backbone and
+`fc` projection can be LoRA-distilled on Agnes 3.1 Flash self-rollouts (tapping block inputs at `[27, 31, 35, 39, 43]`
+with the candidate selector codebooks frozen) before attaching.
+
+## Vision and serving
+
 - **Images and video:** Pass `--vision dynamic` (same Qwen3-VL encoder limits, video sampling at 2 fps and
   `--video-max-tokens` budget as [Qwen4-35B-A3B](qwen4-35b-a3b.md#images-and-video)).
 - **Memory and cards:** Compared to Qwen4-35B-A3B (40 layers), the extra 8 layers add ~20% to expert and KV cache
